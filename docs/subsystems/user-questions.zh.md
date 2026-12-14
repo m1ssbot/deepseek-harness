@@ -22,7 +22,7 @@ interface AskUserQuestionOption {
 
 ## 呈现意图
 
-`AskUserQuestionIntent` 改变呈现方式，保留选项标签和调用方的决策规则。`plan-review` 指定批准选项，并要求提供计划正文。`approval` 要求只有一个阻塞式问题，带有说明以及互不相同的拒绝、允许和可选的始终允许标签，完整对应已提供的选项，不支持多选或计时等待。CUA 前端通过现有 composer 呈现自己的固定审批；普通问答和计划审阅继续使用原有呈现。
+`AskUserQuestionIntent` 改变呈现方式，保留选项标签和调用方的决策规则。`plan-review` 指定批准选项，并要求提供计划正文。`approval` 要求只有一个阻塞式问题，带有说明以及互不相同的拒绝、允许和可选的成对记住选择标签，完整对应已提供的选项，不支持多选或计时等待。CUA 前端通过现有 composer 呈现自己的固定审批；普通问答和计划审阅继续使用原有呈现。
 
 ```ts type-equiv
 /**
@@ -50,11 +50,11 @@ type AskUserQuestionIntent = {
   approve: string
   /** Option label refusing the requested access. */
   reject: string
-  /** Optional persistent grant offered only when the caller supports it. */
-  always?: string
+  /** Optional persistent choices paired behind a remember toggle; absent when the caller cannot save decisions. */
+  remember?: { approve: string; reject: string }
   /** Metadata for human recognition; the caller admits icon sources, which the UI may load as URLs. Never an authorization identity. */
   subject?: { name: string; icon?: string }
-  /** Localized question and limited-grant label; fixed cards own reject/always wording. Option labels remain answer values. */
+  /** Localized question and scope copy; fixed cards own reject, allow, and remember wording. Option labels stay answer values. */
   display?: {
     question: { en: string; [locale: string]: string }
     detail?: { en: string; [locale: string]: string }
@@ -240,11 +240,29 @@ Generated from source by `scripts/gen-cordis-catalog.ts` (verified fresh by `pnp
  * Answer a continued question. The reply is steered into the agent as a
  * user message whose source names the call; that message is also the
  * record that closes the question in the projection.
+ *
+ * The only call this method can answer is one the projection lists as
+ * `continued` on this Session, and it steers a user message into the running
+ * turn, so it speaks for the person the Session runs for. A LiveShare reader
+ * reaches it through the Session read role, which is safe only while an
+ * approval question cannot become `continued`: the projection tracks only
+ * calls made under the timed `ask_user_question` schema, and a call becomes
+ * `continued` only by returning the pending result a timed wait produces (or,
+ * for PTC, a pending dispatch) or by resume repair recording
+ * `TOOL_OUTCOME_UNKNOWN` for a call the process never finished. Plan review
+ * (`plan-review`) and the CUA approvals (`approval`) reach `ctx.userQuestions.ask`
+ * without a `wait` and without a `timeout`, so their result is a settled
+ * answer, an abort, or a failure, never a pending result, and they stay out
+ * of the projection. A future approval surface must keep asking without
+ * `wait`/`timeout`, or it must gain its own owner-only gate; giving it a timed
+ * form makes an approval answerable by a share viewer.
  * @param agent - Live root agent for the owning Session.
  * @param callId - Continued question identity.
  * @param answer - Complete structured answer batch, one item per question of the call.
- * @returns Whether the question is still continued; an accepted reply stays
- *   queued until the agent admits its user message.
+ * @returns Whether the question is still continued (`false` when this Session
+ *   lists no such continued call, or its composition carries no Session
+ *   projections); an accepted reply stays queued until the agent admits its
+ *   user message.
  * @throws {UserQuestionError} `BAD_ANSWER` when the batch does not name each
  *   question of the call exactly once, or `REPLY_QUEUED` when a reply is
  *   already waiting for admission.

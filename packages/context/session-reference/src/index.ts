@@ -13,10 +13,9 @@ import { TextSearchIndex, type SearchKeys } from '@deepseek-ai/dsh-util-text-sea
 import { createUserMessage, freezeMessage, LlmError } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, LlmCallConfig, LlmResolvedModelInfo, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-// Type-only: the `title` projection key plus the live registry and durable
-// cache Context merges — the two projection faces discovery labels from.
+// Type-only: the `title` projection key plus the registry Context merge —
+// the live and zero-I/O projection faces discovery labels from.
 import type { ProjectionSnapshot } from '@deepseek-ai/dsh-session-projection'
-import type {} from '@deepseek-ai/dsh-session-projection-cache'
 import type {} from '@deepseek-ai/dsh-session-title'
 import type {} from '@deepseek-ai/dsh-subagent'
 import type {} from '@deepseek-ai/dsh-system-prompt'
@@ -35,7 +34,8 @@ import type {
   PreparedReferencedMessage, SessionReferenceCandidate, SessionReferenceInput,
   SessionReferenceMentionCandidate, SessionReferenceSource,
 } from './types.ts'
-import { formatSessionReferenceMention, parseSessionReferenceText } from './uri.ts'
+import { formatSessionReferenceMention } from './grammar.ts'
+import { parseSessionReferenceText } from './uri.ts'
 
 export type * from './types.ts'
 export type { Config, SessionReferenceErrorCode } from './config.ts'
@@ -45,13 +45,8 @@ export {
   MAX_REFERENCES,
   SessionReferenceError,
 } from './config.ts'
-export {
-  SESSION_REFERENCE_SCHEME,
-  decodeSessionReferenceUri,
-  encodeSessionReferenceUri,
-  formatSessionReferenceMention,
-  parseSessionReferenceText,
-} from './uri.ts'
+export { SESSION_REFERENCE_SCHEME, encodeSessionReferenceUri, formatSessionReferenceMention } from './grammar.ts'
+export { decodeSessionReferenceUri, parseSessionReferenceText } from './uri.ts'
 
 const DEFAULT_REFERENCE_CONTEXT_FRACTION = 0.2
 
@@ -105,7 +100,7 @@ function candidateKeys({ record, label, displayTitle }: LabelledCandidate): Sear
 
 /** Exact-read consumer that prepares immutable cross-session message context. */
 export class SessionReferenceResolver extends TypertRemoteService {
-  static inject = ['sessionQuery']
+  static inject = ['sessionQuery', 'sessions', 'sessionProjections']
   static Config: z<Config> = z.object({
     maxReferences: z.number().step(1).min(1).max(MAX_REFERENCES).default(MAX_REFERENCES),
     candidateLimit: z.number().step(1).min(1).default(DEFAULT_CANDIDATE_LIMIT),
@@ -197,6 +192,13 @@ export class SessionReferenceResolver extends TypertRemoteService {
    *
    * Discovery runs at keystroke rate, so titles and subagent labels only ever
    * come from projection reads; sessions without either fall back to their id.
+   *
+   * The list names every Session the session index holds, whatever identity the
+   * caller acts for; it is not narrowed to Sessions that caller else can read.
+   * A share viewer therefore learns the id, title, and working-directory path of
+   * each Session on the owner Host, and {@link prepare} reads the snapshot of a
+   * cited Session without asking who cited it. That exposure is a recorded
+   * LiveShare limitation, not a grant: narrowing the list is deferred.
    * @param agent - target agent; self is excluded and its cwd drives ranking.
    * @param query - optional search text: label and display title match
    * fuzzily, session id and working directory as substrings. Matches keep the
@@ -256,28 +258,21 @@ export class SessionReferenceResolver extends TypertRemoteService {
    * session that no projection can answer for — one persisted before the
    * cache was composed — is labeled by its id and cannot be found by its
    * title until it is opened once, which checkpoints it.
-   *
-   * Services are resolved once per call and the cache's snapshot method is
-   * bound once: a service lookup per listed session would dominate the call.
    * @param items - the listed sessions, live or cold.
    * @returns each item with its title-backed mention label and subagent-label-first display title.
    */
   private projectedLabels<T extends { readonly record: SessionRecord }>(
     items: readonly T[],
   ): Array<T & { label: string; displayTitle: string }> {
-    const projections = this.ctx.get('sessionProjections')
-    const sessions = this.ctx.get('sessions')
-    // An attached session answers from its live cut only while the registry is mounted.
-    const attached = new Map(sessions === undefined || projections === undefined
-      ? undefined
-      : sessions.list().map(session => [session.id, session]))
-    const cache = this.ctx.get('sessionProjectionCache')
-    const cachedSnapshot = cache?.cachedSnapshot.bind(cache)
+    const projections = this.ctx.sessionProjections
+    const attached = new Map(this.ctx.sessions.list().map(session => [session.id, session]))
     return items.map((item) => {
       const session = attached.get(item.record.header.id)
-      const snapshot = session !== undefined && projections !== undefined
-        ? projections.snapshot(session, LABEL_KEYS)
-        : cachedSnapshot?.(item.record.header, LABEL_KEYS)
+      const snapshot = session !== undefined
+        ? projections.getProjections(session, LABEL_KEYS)
+        : projections.getProjectionsFromCache(item.record.header, LABEL_KEYS)
+      // A stopped label unit fails the listing as its own fold did.
+      if (snapshot !== undefined && 'error' in snapshot) throw snapshot.error
       const label = titleOf(snapshot) ?? item.record.header.id
       const subagent = snapshot?.values.subagent
       return {
