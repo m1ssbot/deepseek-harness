@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
-title DeepSeek Harness (source)
+title DeepSeek Harness (desktop)
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start-dsh-source.ps1"
 set EXITCODE=%ERRORLEVEL%
 if not "%EXITCODE%"=="0" (

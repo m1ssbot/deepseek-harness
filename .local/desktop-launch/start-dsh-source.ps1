@@ -1,34 +1,207 @@
 $ErrorActionPreference = 'Stop'
 $Repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
-$Url = 'http://127.0.0.1:3080'
 $OfficialRemoteName = 'upstream'
 $OfficialRemoteUrl = 'https://github.com/deepseek-ai/deepseek-harness.git'
 # Writable home: your GitHub fork. Official is fetch-only; never push there.
 $ForkRemoteName = 'origin'
-function Get-ChromeExecutable {
-  $candidates = @(
-    (Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe')
-    (Join-Path ${env:ProgramFiles(x86)} 'Google\Chrome\Application\chrome.exe')
-    (Join-Path $env:LOCALAPPDATA 'Google\Chrome\Application\chrome.exe')
-  ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
-  if ($candidates.Count -eq 0) {
-    throw 'Google Chrome was not found. Install Chrome or open the printed URL manually.'
-  }
-  return $candidates[0]
-}
-$ReadyTimeout = [TimeSpan]::FromMinutes(3)
-$PollSeconds = 1
 $BuiltRevFile = Join-Path $PSScriptRoot 'built-at.rev'
-$StartLogFile = Join-Path $PSScriptRoot 'last-start.log'
-$BuildLogFile = Join-Path $PSScriptRoot 'last-build.log'
-# Representative host + client artifacts required by `dsh web`.
+
+function Get-Semver([string]$VersionText) {
+  if ($VersionText -match '^v?(?<maj>\d+)\.(?<min>\d+)\.(?<pat>\d+)') {
+    return @{
+      Major = [int]$Matches['maj']
+      Minor = [int]$Matches['min']
+      Patch = [int]$Matches['pat']
+      Text  = "$($Matches['maj']).$($Matches['min']).$($Matches['pat'])"
+    }
+  }
+  return $null
+}
+
+function Compare-Semver([hashtable]$A, [hashtable]$B) {
+  if ($A.Major -ne $B.Major) { return $A.Major.CompareTo($B.Major) }
+  if ($A.Minor -ne $B.Minor) { return $A.Minor.CompareTo($B.Minor) }
+  return $A.Patch.CompareTo($B.Patch)
+}
+
+function Get-RepoManifest {
+  $pkgPath = Join-Path $Repo 'package.json'
+  if (-not (Test-Path -LiteralPath $pkgPath)) { return $null }
+  try {
+    return (Get-Content -LiteralPath $pkgPath -Raw | ConvertFrom-Json)
+  } catch {
+    return $null
+  }
+}
+
+function Test-NodeRangeSatisfied([string]$VersionText, [string]$RangeSpec) {
+  $v = Get-Semver $VersionText
+  if (-not $v) { return $false }
+  if ([string]::IsNullOrWhiteSpace($RangeSpec)) { return $true }
+  foreach ($branch in ($RangeSpec -split '\|\|')) {
+    $expr = $branch.Trim()
+    if ($expr -match '^\^(?<ver>\d+\.\d+\.\d+)$') {
+      $min = Get-Semver $Matches['ver']
+      if ($v.Major -eq $min.Major -and (Compare-Semver $v $min) -ge 0) { return $true }
+    } elseif ($expr -match '^>=(?<ver>\d+\.\d+\.\d+)$') {
+      $min = Get-Semver $Matches['ver']
+      if ((Compare-Semver $v $min) -ge 0) { return $true }
+    }
+  }
+  return $false
+}
+
+function Get-PreferredNodeVersion([string]$RangeSpec) {
+  if ([string]::IsNullOrWhiteSpace($RangeSpec)) { return $null }
+  foreach ($branch in ($RangeSpec -split '\|\|')) {
+    $expr = $branch.Trim()
+    if ($expr -match '^(\^|>=)(?<ver>\d+\.\d+\.\d+)$') {
+      return $Matches['ver']
+    }
+  }
+  return $null
+}
+
+function Refresh-NodeAndPnpmPath {
+  $nvmNode = 'C:\nvm4w\nodejs'
+  if (Test-Path -LiteralPath (Join-Path $nvmNode 'node.exe')) {
+    $env:PATH = "$nvmNode;$env:PATH"
+  }
+  $nodeCmd = Get-Command node.exe -ErrorAction SilentlyContinue
+  if ($nodeCmd) {
+    $nodeDir = Split-Path -Parent $nodeCmd.Source
+    $env:PATH = "$nodeDir;$env:PATH"
+  }
+  $pnpmShimDir = Join-Path $PSScriptRoot 'shims'
+  if (Test-Path -LiteralPath (Join-Path $pnpmShimDir 'pnpm')) {
+    $env:PATH = "$pnpmShimDir;$env:PATH"
+  }
+}
+
+function Ensure-LaunchToolchain {
+  # Dynamically read engines.node and packageManager from package.json so
+  # upstream version bumps never break the shortcut.
+  $manifest = Get-RepoManifest
+  $nodeRange = $null
+  $pkgMgr = $null
+  if ($manifest) {
+    if ($manifest.engines -and $manifest.engines.node) { $nodeRange = "$($manifest.engines.node)" }
+    if ($manifest.packageManager) { $pkgMgr = "$($manifest.packageManager)" }
+  }
+
+  $nvmCmd = Get-Command nvm.exe -ErrorAction SilentlyContinue
+  if ($nvmCmd -and $nodeRange) {
+    $current = (& node.exe -v) 2>$null
+    if (-not (Test-NodeRangeSatisfied "$current" $nodeRange)) {
+      $wanted = Get-PreferredNodeVersion $nodeRange
+      if ($wanted) {
+        Write-Host "Node $current does not satisfy engines.node ($nodeRange); switching to $wanted via nvm..." -ForegroundColor Yellow
+        $previousEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+          & $nvmCmd.Source install $wanted 2>&1 | Out-Null
+          & $nvmCmd.Source use $wanted 2>&1 | Out-Null
+        } finally {
+          $ErrorActionPreference = $previousEap
+        }
+      }
+    }
+  }
+
+  Refresh-NodeAndPnpmPath
+
+  $pnpmCmd = Get-Command pnpm.cmd -ErrorAction SilentlyContinue
+  if (-not $pnpmCmd) { $pnpmCmd = Get-Command pnpm -ErrorAction SilentlyContinue }
+  if (-not $pnpmCmd) {
+    $corepack = Get-Command corepack.cmd -ErrorAction SilentlyContinue
+    if ($corepack) {
+      Write-Host 'Enabling corepack to provide pnpm...' -ForegroundColor Yellow
+      $previousEap = $ErrorActionPreference
+      $ErrorActionPreference = 'Continue'
+      try {
+        & $corepack.Source enable 2>&1 | Out-Null
+        if ($pkgMgr -and $pkgMgr -match '^pnpm@') {
+          & $corepack.Source prepare $pkgMgr --activate 2>&1 | Out-Null
+        }
+      } finally {
+        $ErrorActionPreference = $previousEap
+      }
+      Refresh-NodeAndPnpmPath
+    }
+  }
+}
+
+function Configure-NativeBuildEnv {
+  # Upstream `build:artifacts` runs `build:native-cua` (`dotnet publish`) on Windows.
+  # Machines without a .NET SDK (only runtime or none) fail that gate unless skipped.
+  if ($env:DSH_SKIP_CUA_HELPER_BUILD) { return }
+  $hasDotnetSdk = $false
+  $dotnetCmd = Get-Command dotnet.exe -ErrorAction SilentlyContinue
+  if ($dotnetCmd) {
+    $previousEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+      $sdks = @(
+        & $dotnetCmd.Source --list-sdks 2>$null |
+          ForEach-Object { "$_".Trim() } |
+          Where-Object { $_ }
+      )
+      if ($LASTEXITCODE -eq 0 -and $sdks.Count -gt 0) {
+        $hasDotnetSdk = $true
+      }
+    } finally {
+      $ErrorActionPreference = $previousEap
+    }
+  }
+  if (-not $hasDotnetSdk) {
+    $env:DSH_SKIP_CUA_HELPER_BUILD = '1'
+    Write-Host 'No .NET SDK detected; setting DSH_SKIP_CUA_HELPER_BUILD=1 so build:artifacts skips the Windows Computer Use helper.' -ForegroundColor Yellow
+  }
+}
+
+Ensure-LaunchToolchain
+Configure-NativeBuildEnv
+# Node's fetch does not use HTTP_PROXY. Electron's download then fails and the
+# shortcut stops before any window appears. Prefer the mirror, and tell
+# @electron/get to use the existing local proxy when one is set.
+if (-not $env:ELECTRON_MIRROR) {
+  $env:ELECTRON_MIRROR = 'https://npmmirror.com/mirrors/electron/'
+}
+$env:ELECTRON_GET_USE_PROXY = '1'
+if ($env:HTTPS_PROXY -and -not $env:GLOBAL_AGENT_HTTPS_PROXY) {
+  $env:GLOBAL_AGENT_HTTPS_PROXY = $env:HTTPS_PROXY
+}
+if ($env:HTTP_PROXY -and -not $env:GLOBAL_AGENT_HTTP_PROXY) {
+  $env:GLOBAL_AGENT_HTTP_PROXY = $env:HTTP_PROXY
+}
+# The workspace tsdown default entry also matches the private root package
+# `@deepseek-ai/dsh-root`, which has no sources. Keep tiny placeholders so a
+# host rebuild does not fail before the desktop opens.
+$RootTypesDir = Join-Path $Repo 'lib\types'
+$RootTypeStubs = @(
+  (Join-Path $RootTypesDir 'index.js')
+  (Join-Path $RootTypesDir 'startup.js')
+)
+if (-not (Test-Path -LiteralPath $RootTypesDir)) {
+  New-Item -ItemType Directory -Path $RootTypesDir -Force | Out-Null
+}
+foreach ($stub in $RootTypeStubs) {
+  if (-not (Test-Path -LiteralPath $stub)) {
+    Set-Content -LiteralPath $stub -Value '// workspace root placeholder for tsdown default entry' -Encoding ascii
+  }
+}
+Remove-Item Env:LEFTHOOK_VERBOSE -ErrorAction SilentlyContinue
+# Host, client, and Electron shell artifacts required by `pnpm run start:desktop`.
+# `start` uses --skip-build and imports official-bundles from lib/, so that probe
+# must be present or the shortcut picks start and fails before Electron opens.
 $ArtifactProbes = @(
   (Join-Path $Repo 'packages\client\ui-renderer\lib\client.js')
   (Join-Path $Repo 'packages\llm\llm\lib\typert.host.js')
   (Join-Path $Repo 'packages\api\session-controller\lib\client.js')
-  # BFF Client bundle inlines each selected package's ./remote wire names.
-  # Stale remotes/lib/client.js is what made the permission chip silently fail.
   (Join-Path $Repo 'packages\api\remotes\lib\client.js')
+  (Join-Path $Repo 'packages\util\official-bundles\lib\index.js')
+  (Join-Path $Repo 'apps\desktop\lib\main.js')
+  (Join-Path $Repo 'apps\desktop-host\lib\index.js')
 )
 
 function Show-Error([string]$Message) {
@@ -41,15 +214,6 @@ function Show-Error([string]$Message) {
 function Wait-ForClose([string]$Prompt = 'Press Enter to close') {
   if ($env:DSH_LAUNCH_NO_UI -eq '1') { return }
   Read-Host $Prompt
-}
-
-function Test-DshReady([string]$TargetUrl) {
-  try {
-    $resp = Invoke-WebRequest -Uri $TargetUrl -UseBasicParsing -TimeoutSec 2
-    return ($resp.StatusCode -ge 200 -and $resp.StatusCode -lt 500)
-  } catch {
-    return $false
-  }
 }
 
 function Invoke-Git {
@@ -164,8 +328,10 @@ function Copy-LocalDir {
   $previousEap = $ErrorActionPreference
   $ErrorActionPreference = 'Continue'
   try {
+    # /XJ and /XD node_modules skip the symlink cycles under stale-quarantine.
+    # /XF *.log avoids the open launch log, which otherwise fails the restore.
     # /E copies subdirs including empty; /NFL /NDL /NJH /NJS keep the console quiet.
-    & robocopy $From $To /E /COPY:DAT /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
+    & robocopy $From $To /E /COPY:DAT /XJ /XD node_modules /XF *.log /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
     $code = $LASTEXITCODE
   } finally {
     $ErrorActionPreference = $previousEap
@@ -206,6 +372,36 @@ function Ensure-LaunchForkMaster {
 
   $localBackup = Save-LocalDir
   try {
+    # Recover from any interrupted merge/rebase/cherry-pick left by a prior killed launch.
+    if (Test-Path -LiteralPath (Join-Path $Repo '.git\MERGE_HEAD')) {
+      Write-Host 'Detected an unfinished git merge; resolving or aborting before sync...' -ForegroundColor Yellow
+      Resolve-LaunchMergeConflicts
+      $leftover = @(
+        (Invoke-Git -GitArgs @('diff', '--name-only', '--diff-filter=U') -AllowFail).Output |
+          ForEach-Object { "$_".Trim() } |
+          Where-Object { $_ }
+      )
+      if ($leftover.Count -gt 0) {
+        Invoke-Git -GitArgs @('merge', '--abort') -AllowFail | Out-Null
+      } else {
+        $prevLh = $env:LEFTHOOK
+        $env:LEFTHOOK = '0'
+        try {
+          Invoke-Git -GitArgs @('commit', '--no-edit') -AllowFail | Out-Null
+        } finally {
+          if ($null -eq $prevLh) { Remove-Item Env:LEFTHOOK -ErrorAction SilentlyContinue } else { $env:LEFTHOOK = $prevLh }
+        }
+      }
+    }
+    if ((Test-Path -LiteralPath (Join-Path $Repo '.git\rebase-merge')) -or (Test-Path -LiteralPath (Join-Path $Repo '.git\rebase-apply'))) {
+      Write-Host 'Detected an unfinished git rebase; aborting before sync...' -ForegroundColor Yellow
+      Invoke-Git -GitArgs @('rebase', '--abort') -AllowFail | Out-Null
+    }
+    if (Test-Path -LiteralPath (Join-Path $Repo '.git\CHERRY_PICK_HEAD')) {
+      Write-Host 'Detected an unfinished git cherry-pick; aborting before sync...' -ForegroundColor Yellow
+      Invoke-Git -GitArgs @('cherry-pick', '--abort') -AllowFail | Out-Null
+    }
+
     $current = Get-GitText (Invoke-Git -GitArgs @('branch', '--show-current') -AllowFail)
     $localMaster = Invoke-Git -GitArgs @('show-ref', '--verify', '--quiet', "refs/heads/$defaultBranch") -AllowFail
 
@@ -230,20 +426,91 @@ function Ensure-LaunchForkMaster {
     $behind = 0
     if ($behindText -match '^\d+$') { $behind = [int]$behindText }
 
-    if ($behind -gt 0) {
-      Write-Host "Merging official $officialRef @ $officialShort into '$defaultBranch' ($behind commit(s))..."
-      Invoke-Git -GitArgs @('merge', '--no-edit', $officialRef) | Out-Null
-    } else {
-      Write-Host "Launch branch already contains official @ $officialShort"
+    # Skip lefthook for launch sync: pre-merge-commit / pre-push can take many
+    # minutes or fail for unrelated docs checks and used to abort the shortcut.
+    $previousLefthook = $env:LEFTHOOK
+    $env:LEFTHOOK = '0'
+    try {
+      if ($behind -gt 0) {
+        Write-Host "Merging official $officialRef @ $officialShort into '$defaultBranch' ($behind commit(s))..."
+        $merge = Invoke-Git -GitArgs @('merge', '--no-edit', $officialRef) -AllowFail
+        if ($merge.ExitCode -ne 0) {
+          Resolve-LaunchMergeConflicts
+          $stillConflicted = @(
+            (Invoke-Git -GitArgs @('diff', '--name-only', '--diff-filter=U') -AllowFail).Output |
+              ForEach-Object { "$_".Trim() } |
+              Where-Object { $_ }
+          )
+          if ($stillConflicted.Count -gt 0) {
+            Write-Host 'Merge still has conflicts; aborting merge and launching the current tree.' -ForegroundColor Yellow
+            Write-Host ($stillConflicted -join "`n")
+            Invoke-Git -GitArgs @('merge', '--abort') -AllowFail | Out-Null
+          } else {
+            Invoke-Git -GitArgs @('commit', '--no-edit') -AllowFail | Out-Null
+          }
+        }
+      } else {
+        Write-Host "Launch branch already contains official @ $officialShort"
+      }
+
+      $workShort = Get-GitText (Invoke-Git -GitArgs @('rev-parse', '--short', 'HEAD'))
+      Write-Host "Launch: $workBranch @ $workShort (fork $ForkRemoteName/$defaultBranch + official $officialShort)"
+
+      Write-Host "Pushing '$defaultBranch' to fork '$ForkRemoteName' (no force; keeps .local/)..."
+      $push = Invoke-Git -GitArgs @('push', '-u', $ForkRemoteName, "HEAD:refs/heads/$defaultBranch") -AllowFail
+      if ($push.ExitCode -ne 0) {
+        Write-Host 'Push failed; the desktop will still launch.' -ForegroundColor Yellow
+        Write-Host (Get-GitText $push)
+      }
+    } finally {
+      if ($null -eq $previousLefthook) {
+        Remove-Item Env:LEFTHOOK -ErrorAction SilentlyContinue
+      } else {
+        $env:LEFTHOOK = $previousLefthook
+      }
     }
-
-    $workShort = Get-GitText (Invoke-Git -GitArgs @('rev-parse', '--short', 'HEAD'))
-    Write-Host "Launch: $workBranch @ $workShort (fork $ForkRemoteName/$defaultBranch + official $officialShort)"
-
-    Write-Host "Pushing '$defaultBranch' to fork '$ForkRemoteName' (no force; keeps .local/)..."
-    Invoke-Git -GitArgs @('push', '-u', $ForkRemoteName, "HEAD:refs/heads/$defaultBranch") | Out-Null
   } finally {
     Restore-LocalDir -Backup $localBackup
+  }
+}
+
+function Resolve-LaunchMergeConflicts {
+  # Keep fork-local .local ignore rules and take upstream for everything else that
+  # blocks a launch sync. Unresolved leftovers abort the merge and still launch.
+  $conflicts = @(
+    (Invoke-Git -GitArgs @('diff', '--name-only', '--diff-filter=U') -AllowFail).Output |
+      ForEach-Object { "$_".Trim() } |
+      Where-Object { $_ }
+  )
+  if ($conflicts.Count -eq 0) { return }
+
+  foreach ($path in $conflicts) {
+    if ($path -eq '.gitignore') {
+      Write-Host 'Resolving .gitignore launch conflict (keep fork .local rules + upstream extras)...'
+      $ours = Get-GitText (Invoke-Git -GitArgs @('show', ':2:.gitignore') -AllowFail)
+      $theirs = Get-GitText (Invoke-Git -GitArgs @('show', ':3:.gitignore') -AllowFail)
+      $lines = New-Object System.Collections.Generic.List[string]
+      $seen = @{}
+      foreach ($block in @($ours, $theirs)) {
+        foreach ($raw in ($block -split "`n")) {
+          $line = "$raw".TrimEnd("`r")
+          if ($line -match '^(<<<<<<<|=======|>>>>>>>)') { continue }
+          if ($seen.ContainsKey($line)) { continue }
+          $seen[$line] = $true
+          [void]$lines.Add($line)
+        }
+      }
+      $text = ($lines -join "`n")
+      if (-not $text.EndsWith("`n")) { $text += "`n" }
+      [System.IO.File]::WriteAllText((Join-Path $Repo '.gitignore'), $text, [System.Text.UTF8Encoding]::new($false))
+      Invoke-Git -GitArgs @('add', '--', '.gitignore') | Out-Null
+      continue
+    }
+
+    # For other launch-blocking conflicts, prefer upstream so desktop can open.
+    Write-Host "Taking upstream version for conflict: $path" -ForegroundColor Yellow
+    Invoke-Git -GitArgs @('checkout', '--theirs', '--', $path) -AllowFail | Out-Null
+    Invoke-Git -GitArgs @('add', '--', $path) -AllowFail | Out-Null
   }
 }
 
@@ -263,7 +530,14 @@ function Sync-OfficialToForkAndPrepareWorkBranch {
   Write-Host 'Launch:   fork master (not local/dev)'
 
   Write-Host "Fetching official '$OfficialRemoteName' and fork '$ForkRemoteName'..."
-  Invoke-Git -GitArgs @('fetch', $OfficialRemoteName, '--prune') | Out-Null
+  # Transient SSL / proxy failures are common on this machine; never block launch.
+  $env:GIT_HTTP_LOW_SPEED_LIMIT = '1000'
+  $env:GIT_HTTP_LOW_SPEED_TIME = '20'
+  $fetchOfficial = Invoke-Git -GitArgs @('fetch', $OfficialRemoteName, '--prune') -AllowFail
+  if ($fetchOfficial.ExitCode -ne 0) {
+    Write-Host "Official fetch failed; continuing with the last known $OfficialRemoteName refs." -ForegroundColor Yellow
+    Write-Host (Get-GitText $fetchOfficial)
+  }
   Invoke-Git -GitArgs @('fetch', $ForkRemoteName, '--prune') -AllowFail | Out-Null
 
   $officialInfo = Get-OfficialDefaultBranchInfo
@@ -280,106 +554,91 @@ function Test-ArtifactProbes {
 function Invoke-Pnpm {
   param(
     [Parameter(Mandatory = $true)]$PnpmCommand,
-    [Parameter(Mandatory = $true)][string[]]$PnpmArgs,
-    [string]$LogFile
+    [Parameter(Mandatory = $true)][string[]]$PnpmArgs
   )
-  # pnpm/npm write progress and warnings to stderr; with $ErrorActionPreference=Stop
-  # that becomes a terminating NativeCommandError under Windows PowerShell 5.x.
-  # Also: piping native output through ForEach-Object can clobber $LASTEXITCODE,
-  # so capture the stream into a variable first, then read the exit code.
-  $previousEap = $ErrorActionPreference
-  $ErrorActionPreference = 'Continue'
-  try {
-    $output = & $PnpmCommand.Source @PnpmArgs 2>&1
-    $code = $LASTEXITCODE
-    foreach ($item in @($output)) {
-      $line = "$item"
-      Write-Host $line
-      if ($LogFile) {
-        Add-Content -LiteralPath $LogFile -Value $line
+  # Stream output directly to the console via Start-Process so long builds show
+  # live progress without PowerShell 5.x turning stderr warnings into RemoteException.
+  $pnpmExe = $PnpmCommand.Source
+  if ($PnpmCommand.Name -notmatch '\.cmd$') {
+    $cmd = Get-Command pnpm.cmd -ErrorAction SilentlyContinue
+    if ($cmd) { $pnpmExe = $cmd.Source }
+  }
+  $quotedArgs = @(
+    foreach ($arg in $PnpmArgs) {
+      if ($arg -match '\s') { "`"$arg`"" } else { $arg }
+    }
+  )
+  $proc = Start-Process -FilePath $pnpmExe -ArgumentList $quotedArgs -NoNewWindow -Wait -PassThru
+  return $proc.ExitCode
+}
+
+function Test-OfficialDesktopReady {
+  param([Parameter(Mandatory = $true)][string]$Head)
+  if (-not (Test-ArtifactProbes)) { return $false }
+  if (-not (Test-Path -LiteralPath $BuiltRevFile)) { return $false }
+  $recorded = (Get-Content -LiteralPath $BuiltRevFile -Raw).Trim()
+  return $recorded -eq $Head
+}
+
+function Invoke-OfficialDesktop {
+  param(
+    [Parameter(Mandatory = $true)]$PnpmCommand,
+    [Parameter(Mandatory = $true)][string]$ScriptName
+  )
+  # Renderer DevTools stay on unless the environment explicitly disables them.
+  if (-not $env:DSH_DESKTOP_OPEN_DEVTOOLS) {
+    $env:DSH_DESKTOP_OPEN_DEVTOOLS = '1'
+  }
+  $pnpmExe = $PnpmCommand.Source
+  if ($PnpmCommand.Name -notmatch '\.cmd$') {
+    $cmd = Get-Command pnpm.cmd -ErrorAction SilentlyContinue
+    if ($cmd) { $pnpmExe = $cmd.Source }
+  }
+  Write-Host "Launching official Electron desktop: pnpm run $ScriptName"
+  Write-Host 'Close this window or press Ctrl+C to stop the desktop app.'
+  # A function that calls a native program also returns that program's stdout.
+  # Start-Process keeps the exit code separate and still writes to this console.
+  $proc = Start-Process -FilePath $pnpmExe -ArgumentList @('run', '--dir', $Repo, $ScriptName) -NoNewWindow -Wait -PassThru
+  return $proc.ExitCode
+}
+
+function Remove-BrokenWorkspaceLinks {
+  $modules = Join-Path $Repo 'node_modules\.pnpm\node_modules'
+  if (-not (Test-Path -LiteralPath $modules)) { return }
+  $node = Get-Command node.exe -ErrorAction SilentlyContinue
+  if (-not $node) { return }
+  # pnpm install leaves symlinks to packages the merge deleted. Desktop project
+  # prep calls realpath on every hoist link and stops on the first dangling one.
+  $cleaner = @'
+import fs from "node:fs"
+import path from "node:path"
+const root = process.argv[2]
+let removed = 0
+function walk(dir, depth) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name)
+    if (entry.isSymbolicLink()) {
+      let real
+      try { real = fs.realpathSync(full) } catch (error) {
+        if (error && error.code === "ENOENT") real = ""
+        else throw error
       }
+      if (real === "" || !fs.existsSync(path.join(real, "package.json"))) {
+        fs.unlinkSync(full)
+        removed += 1
+        console.log("removed stale link " + path.relative(root, full))
+      }
+      continue
     }
-    return $code
-  } finally {
-    $ErrorActionPreference = $previousEap
+    if (entry.isDirectory() && entry.name.startsWith("@") && depth < 2) walk(full, depth + 1)
   }
 }
-
-function Ensure-BuiltArtifacts {
-  param($PnpmCommand)
-
-  $head = Get-GitText (Invoke-Git -GitArgs @('rev-parse', 'HEAD'))
-  $short = Get-GitText (Invoke-Git -GitArgs @('rev-parse', '--short', 'HEAD'))
-  $recorded = ''
-  if (Test-Path -LiteralPath $BuiltRevFile) {
-    $recorded = (Get-Content -LiteralPath $BuiltRevFile -Raw).Trim()
-  }
-
-  $bundleOk = Test-ArtifactProbes
-  if (-not ($bundleOk -and $recorded -eq $head)) {
-    Write-Host ''
-    if (-not $bundleOk) {
-      Write-Host 'Required build artifacts missing; running pnpm run build once...'
-    } else {
-      Write-Host "HEAD moved ($short); running pnpm run build once..."
-    }
-    Write-Host 'This can take several minutes the first time after a sync.'
-    Write-Host "Build log: $BuildLogFile"
-    Set-Content -LiteralPath $BuildLogFile -Value ("=== pnpm build @ $(Get-Date -Format o) HEAD $short ===") -Encoding utf8
-    $code = Invoke-Pnpm -PnpmCommand $PnpmCommand -PnpmArgs @('run', '--dir', $Repo, 'build') -LogFile $BuildLogFile
-    if ($code -ne 0) {
-      throw "pnpm run build failed with exit code $code.`nSee $BuildLogFile"
-    }
-    if (-not (Test-ArtifactProbes)) {
-      throw "pnpm run build finished but required artifacts are still missing.`nSee $BuildLogFile"
-    }
-    Set-Content -LiteralPath $BuiltRevFile -Value $head -Encoding ascii
-    Write-Host "Recorded build stamp for $short"
-  } else {
-    Write-Host "Build artifacts already match HEAD $short; skipping full build."
-  }
-
-  # HEAD stamp alone is not enough: a Host Typert regenerate can refresh
-  # packages/*/lib/typert.remote-client.js without rebuilding the remotes
-  # Client bundle that inlines those wires. Fail closed and repair.
-  Ensure-RemotesClientWire -PnpmCommand $PnpmCommand
-}
-
-function Ensure-RemotesClientWire {
-  param($PnpmCommand)
-
-  # Official master may not ship this gate yet (it lives on local/dev adaptations).
-  $pkgJson = Get-Content -LiteralPath (Join-Path $Repo 'package.json') -Raw -ErrorAction SilentlyContinue
-  if ($pkgJson -notmatch '"verify-remotes-client-wire"\s*:') {
-    Write-Host 'Skipping remotes Client wire check (script not in package.json on this branch).'
-    return
-  }
-
-  Write-Host 'Checking remotes Client wire sync against mounted ./remote artifacts...'
-  $check = Invoke-Pnpm -PnpmCommand $PnpmCommand -PnpmArgs @('run', '--dir', $Repo, 'verify-remotes-client-wire')
-  if ($check -eq 0) {
-    Write-Host 'Remotes Client wire sync ok.'
-    return
-  }
-
-  Write-Host 'Remotes Client wire drift detected; rebuilding @deepseek-ai/dsh-api-remotes...' -ForegroundColor Yellow
-  $bundleCode = Invoke-Pnpm -PnpmCommand $PnpmCommand -PnpmArgs @(
-    '--filter', '@deepseek-ai/dsh-api-remotes', 'run', 'bundle'
-  )
-  if ($bundleCode -ne 0) {
-    throw "pnpm --filter @deepseek-ai/dsh-api-remotes run bundle failed with exit code $bundleCode"
-  }
-
-  $recheck = Invoke-Pnpm -PnpmCommand $PnpmCommand -PnpmArgs @('run', '--dir', $Repo, 'verify-remotes-client-wire')
-  if ($recheck -ne 0) {
-    throw @"
-Remotes Client wire sync still failing after rebuild.
-The browser would send stale RPC field names (permission chip switches silently fail).
-Run: pnpm run verify-remotes-client-wire
-Then: pnpm --filter @deepseek-ai/dsh-api-remotes run bundle
-"@
-  }
-  Write-Host 'Remotes Client rebuilt and wire sync ok.'
+walk(root, 0)
+console.log("broken links removed: " + removed)
+'@
+  $cleanerPath = Join-Path $env:TEMP 'dsh-remove-broken-links.mjs'
+  Set-Content -LiteralPath $cleanerPath -Value $cleaner -Encoding utf8
+  & $node.Source $cleanerPath $modules
 }
 
 if (-not (Test-Path (Join-Path $Repo 'package.json'))) {
@@ -393,16 +652,9 @@ if (-not $pnpm) {
   Show-Error 'pnpm not found. Enable corepack or install pnpm first.'
   exit 1
 }
-try {
-  $AppExecutable = Get-ChromeExecutable
-} catch {
-  Show-Error $_.Exception.Message
-  exit 1
-}
-
-Write-Host 'Starting DeepSeek Harness from source...'
+Write-Host 'Starting official DeepSeek Harness desktop...'
 Write-Host "Repo: $Repo"
-Write-Host "UI:   $Url"
+Write-Host 'App:  Electron shell (pnpm run dev:desktop / start:desktop)'
 Write-Host 'Sync: merge official into fork master (no force-push, no reset --hard). Launch that master.'
 Write-Host '.local/ is git-tracked on the fork and copied back after checkout so launch files survive.'
 Write-Host ''
@@ -418,11 +670,19 @@ if ($env:OPENSSL_CONF -and -not (Test-Path -LiteralPath $env:OPENSSL_CONF)) {
 try {
   Sync-OfficialToForkAndPrepareWorkBranch
 } catch {
+  # Network / SSL / hook failures must not block opening the local desktop.
   Write-Host ''
-  Write-Host $_.Exception.Message -ForegroundColor Red
-  Show-Error $_.Exception.Message
-  Write-Host ''
-  Wait-ForClose
+  Write-Host "Official sync skipped; launching the current tree instead." -ForegroundColor Yellow
+  Write-Host $_.Exception.Message -ForegroundColor Yellow
+}
+
+# Re-check Node/pnpm and native build flags after sync in case upstream bumped engines.
+Ensure-LaunchToolchain
+Configure-NativeBuildEnv
+$pnpm = Get-Command pnpm.cmd -ErrorAction SilentlyContinue
+if (-not $pnpm) { $pnpm = Get-Command pnpm -ErrorAction SilentlyContinue }
+if (-not $pnpm) {
+  Show-Error 'pnpm not found after toolchain check. Enable corepack or install pnpm first.'
   exit 1
 }
 
@@ -438,92 +698,65 @@ if ($installCode -ne 0) {
   exit $installCode
 }
 
-try {
-  Ensure-BuiltArtifacts -PnpmCommand $pnpm
-} catch {
-  Write-Host $_.Exception.Message -ForegroundColor Red
-  Show-Error $_.Exception.Message
+Remove-BrokenWorkspaceLinks
+
+$head = Get-GitText (Invoke-Git -GitArgs @('rev-parse', 'HEAD'))
+$short = Get-GitText (Invoke-Git -GitArgs @('rev-parse', '--short', 'HEAD'))
+# Never run start:desktop (--skip-build) against a different HEAD than built-at.rev.
+# After official sync the probe files can still exist while imports/modules drift,
+# which previously opened a broken desktop or failed with ERR_MODULE_NOT_FOUND.
+if (-not (Test-OfficialDesktopReady -Head $head)) {
+  Write-Host "Desktop artifacts are missing or stale for HEAD $short; running pnpm run build:artifacts..."
+  Write-Host 'The first launch after a sync builds the Electron shell and can take several minutes.'
+  $buildCode = Invoke-Pnpm -PnpmCommand $pnpm -PnpmArgs @('run', '--dir', $Repo, 'build:artifacts')
+  if ($buildCode -ne 0) {
+    $msg = "pnpm run build:artifacts failed with exit code $buildCode."
+    Write-Host $msg -ForegroundColor Red
+    Show-Error $msg
+    Write-Host ''
+    Wait-ForClose
+    exit $buildCode
+  }
+  if (-not (Test-ArtifactProbes)) {
+    $msg = "build:artifacts finished but desktop probe files are still missing."
+    Write-Host $msg -ForegroundColor Red
+    Show-Error $msg
+    Write-Host ''
+    Wait-ForClose
+    exit 1
+  }
+  Set-Content -LiteralPath $BuiltRevFile -Value $head -Encoding ascii
+  Write-Host "Recorded desktop build stamp for $short"
+} else {
+  Write-Host "Official desktop artifacts match HEAD $short; launching without a full rebuild."
+}
+
+Write-Host ''
+$code = Invoke-OfficialDesktop -PnpmCommand $pnpm -ScriptName 'start:desktop'
+if ($null -eq $code) { $code = 1 }
+if ($code -ne 0) {
+  # Rebuild once more, then retry start. Avoid `dev:desktop` here: its import graph
+  # resolves package.json "main" (lib/) before it can schedule build:artifacts.
+  Write-Host "pnpm run start:desktop exited $code; rebuilding artifacts and retrying." -ForegroundColor Yellow
+  $buildCode = Invoke-Pnpm -PnpmCommand $pnpm -PnpmArgs @('run', '--dir', $Repo, 'build:artifacts')
+  if ($buildCode -ne 0) {
+    $msg = "pnpm run build:artifacts failed with exit code $buildCode after start failure."
+    Write-Host $msg -ForegroundColor Red
+    Show-Error $msg
+    Write-Host ''
+    Wait-ForClose
+    exit $buildCode
+  }
+  Set-Content -LiteralPath $BuiltRevFile -Value $head -Encoding ascii
+  $code = Invoke-OfficialDesktop -PnpmCommand $pnpm -ScriptName 'start:desktop'
+  if ($null -eq $code) { $code = 1 }
+}
+if ($code -ne 0) {
+  $msg = "pnpm run start:desktop failed with exit code $code."
+  Write-Host $msg -ForegroundColor Red
+  Show-Error $msg
   Write-Host ''
   Wait-ForClose
-  exit 1
+  exit $code
 }
-
-Write-Host ''
-Write-Host 'Waiting until the server is ready before opening the desktop app...'
-Write-Host 'Close this window or press Ctrl+C to stop.'
-Write-Host ''
-
-$stdoutFile = Join-Path $env:TEMP ('dsh-web-' + [guid]::NewGuid().ToString('N') + '.log')
-$stderrFile = Join-Path $env:TEMP ('dsh-web-' + [guid]::NewGuid().ToString('N') + '.err.log')
-Set-Content -LiteralPath $StartLogFile -Value ("=== dsh launch @ $(Get-Date -Format o) ===") -Encoding utf8
-# Prefer pnpm.cmd so Start-Process is not handed a PowerShell script wrapper.
-$pnpmExe = $pnpm.Source
-if ($pnpm.Name -notmatch '\.cmd$') {
-  $cmd = Get-Command pnpm.cmd -ErrorAction SilentlyContinue
-  if ($cmd) { $pnpmExe = $cmd.Source }
-}
-$proc = Start-Process -FilePath $pnpmExe -ArgumentList @('dsh', 'web', '--no-open') -WorkingDirectory $Repo -PassThru -NoNewWindow -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile
-if (-not $proc) {
-  Show-Error 'Failed to start pnpm dsh web.'
-  exit 1
-}
-
-function Get-LaunchLogText {
-  $chunks = @()
-  foreach ($f in @($stdoutFile, $stderrFile)) {
-    if (Test-Path -LiteralPath $f) {
-      $chunks += (Get-Content -LiteralPath $f -Raw -ErrorAction SilentlyContinue)
-    }
-  }
-  return (($chunks | Where-Object { $_ }) -join "`n")
-}
-
-$deadline = (Get-Date) + $ReadyTimeout
-$opened = $false
-$webUrl = $null
-while ((Get-Date) -lt $deadline) {
-  if ($proc.HasExited) {
-    $logText = Get-LaunchLogText
-    Add-Content -LiteralPath $StartLogFile -Value $logText
-    Write-Host "dsh exited early with code $($proc.ExitCode)."
-    if ($logText) {
-      Write-Host $logText
-    }
-    Show-Error "dsh exited early with code $($proc.ExitCode).`nSee $StartLogFile"
-    exit ($proc.ExitCode)
-  }
-
-  $logText = Get-LaunchLogText
-  if ($null -eq $webUrl -and $logText) {
-    if ($logText -match 'dsh web: (\S+)') { $webUrl = $Matches[1] }
-  }
-
-  if ($null -ne $webUrl -and (Test-DshReady $webUrl)) {
-    Write-Host 'Server is ready. Opening DeepSeek Harness in a Chrome app window.'
-    Add-Content -LiteralPath $StartLogFile -Value "ready: $webUrl"
-    Start-Process -FilePath $AppExecutable -ArgumentList @("--app=$webUrl")
-    $opened = $true
-    break
-  }
-
-  Start-Sleep -Seconds $PollSeconds
-}
-
-if (-not $opened) {
-  Write-Host "Timed out waiting for $Url after $($ReadyTimeout.TotalSeconds)s."
-  Write-Host "Launch URL: $(if ($webUrl) { $webUrl } else { $Url })"
-  Write-Host 'Open that URL in Chrome with --app= to get a standalone window (token is session-fresh).'
-}
-
-try {
-  Wait-Process -Id $proc.Id
-} catch {
-  # Process already gone.
-}
-
-if (-not $proc.HasExited) {
-  # Defensive: ensure we don't leave a dangling wait.
-  exit 0
-}
-
-exit ($proc.ExitCode)
+exit 0

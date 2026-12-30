@@ -1,0 +1,10 @@
+#!/bin/sh
+# Git's sh prefers this extensionless file over pnpm.cmd. The nvm shim then
+# runs package scripts in a cmd whose PATH cannot see npm. Invoke node.exe.
+NODEEXE=$(command -v node.exe)
+if [ -z "$NODEEXE" ]; then
+  echo "desktop launch: node.exe was not found on PATH" >&2
+  exit 127
+fi
+BASE=${NODEEXE%/*}
+exec "$NODEEXE" "$BASE/node_modules/corepack/dist/pnpm.js" "$@"
