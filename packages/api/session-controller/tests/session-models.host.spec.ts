@@ -95,12 +95,12 @@ async function harness(logged?: {
   agent: Agent
   sessionId: SessionId
 }> {
-  await ctx.plugin(SessionStore)
-  await ctx.plugin(PersistedSessionDataService)
-  await ctx.plugin(SessionProjectionRegistry)
-  await ctx.plugin(SystemPrompt, { personaPrefix: '' })
-  await ctx.plugin(LlmRuntime)
-  await ctx.plugin(AgentRegistry)
+  await ctx.use(SessionStore)
+  await ctx.use(PersistedSessionDataService)
+  await ctx.use(SessionProjectionRegistry)
+  await ctx.use(SystemPrompt, { personaPrefix: '' })
+  await ctx.use(LlmRuntime)
+  await ctx.use(AgentRegistry)
   ctx.llm.registerAdapter(['deepseek-official'], new CatalogAdapter('DeepSeek', [
     { provider: 'deepseek-official', id: 'deepseek-chat', name: 'DeepSeek Chat' },
     { provider: 'deepseek-official', id: 'deepseek-reasoner', name: 'DeepSeek Reasoner', description: 'Reasoning model' },
@@ -146,6 +146,7 @@ async function harness(logged?: {
     runMaintenance: async () => { throw new Error('unexpected maintenance') },
     send: vi.fn(),
     inject: vi.fn(),
+    wake: vi.fn(),
     cancel: vi.fn(),
     followup: vi.fn(),
     steer: vi.fn(),
@@ -424,7 +425,8 @@ describe('Web session model selection', () => {
       cwd: '/tmp',
     })
     ctx.agents.setFactory({
-      async createAgent(ownerCtx, options) {
+      async start(ownerCtx, options) {
+        if (options.kind !== 'create') throw new Error('expected a new Session')
         const session = await createLiveSession(ctx, { id: options.sessionId })
         const agentOptions = options.agentOptions ?? {}
         const projection = await ownerCtx.sessionProjections.register(modelSelectionProjectionDefinition)
@@ -434,8 +436,6 @@ describe('Web session model selection', () => {
         await registerTestAgent(ctx, agent)
         return { agent, dispose: () => Promise.resolve() }
       },
-      resume: () => Promise.reject(new Error('unexpected resume')),
-      createFromData: () => Promise.reject(new Error('unexpected createFromData')),
     })
     const first = expectValue(await remote.create({ cwd: '/tmp' }))
     const second = expectValue(await remote.create({ cwd: '/tmp' }))

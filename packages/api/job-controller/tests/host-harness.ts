@@ -11,17 +11,17 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 /** A registry with a tiny ring so eviction is cheap to reach. */
 export async function harness(): Promise<Context> {
   const ctx = new Context()
-  await ctx.plugin(MemorySessionDataService)
-  await ctx.plugin(SessionProjectionRegistry)
-  await ctx.plugin(AgentRegistry)
-  await ctx.plugin(LocalJobRegistry, { retainBytes: 64, settledRetainBytes: 64 })
+  await ctx.use(MemorySessionDataService)
+  await ctx.use(SessionProjectionRegistry)
+  await ctx.use(AgentRegistry)
+  await ctx.use(LocalJobRegistry, { retainBytes: 64, settledRetainBytes: 64 })
   ctx.jobs.attachController('job-controller-test')
   return ctx
 }
 
 /** Register a live agent for `rawId` under its own lifecycle scope. */
 export async function registerAgent(ctx: Context, rawId: string): Promise<Agent & { disposeScope: () => Promise<void> }> {
-  const scopeFiber = ctx.plugin(() => {})
+  const scopeFiber = ctx.use(() => {})
   const id = brandString<SessionId>(rawId)
   const session = await createUnpublishedSession(ctx, { id })
   const agent: Agent & { disposeScope: () => Promise<void> } = {
@@ -34,6 +34,7 @@ export async function registerAgent(ctx: Context, rawId: string): Promise<Agent 
     ctx: scopeFiber.ctx,
     send: () => {},
     followup: () => {},
+    wake: () => {},
     steer: () => {},
     inject: () => {},
     cancel: () => {},
@@ -50,13 +51,14 @@ export async function registerAgent(ctx: Context, rawId: string): Promise<Agent 
  * handle's writers. A cancel settles the job as killed unless `slowStop`
  * keeps it stopping until the test settles it.
  */
-export function startJob(ctx: Context, options: { label?: string; owner?: SessionId; slowStop?: boolean } = {}) {
+export function startJob(ctx: Context, options: { label?: string; owner?: SessionId; slowStop?: boolean; attached?: boolean } = {}) {
   let settle!: (outcome: JobOutcome) => void
   let handle!: JobHandle
   const id = ctx.jobs.start({
     kind: 'bash',
     label: options.label ?? 'echo',
     ...options.owner !== undefined ? { owner: options.owner } : {},
+    ...options.attached === true ? { attached: true } : {},
     run: (job) => {
       handle = job
       return {

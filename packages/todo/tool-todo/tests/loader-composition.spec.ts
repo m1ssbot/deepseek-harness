@@ -29,7 +29,7 @@ import { createUnpublishedSession, MemorySessionDataService, unsupportedModel, u
 async function memoryFixtureContext(): Promise<Context> {
   const fixtureCtx = new Context()
   onTestFinished(() => fixtureCtx.fiber.dispose())
-  await fixtureCtx.plugin(MemorySessionDataService)
+  await fixtureCtx.use(MemorySessionDataService)
   return fixtureCtx
 }
 
@@ -44,14 +44,14 @@ afterEach(async () => {
 })
 
 async function agent(ctx: Context): Promise<Agent> {
-  const scope = ctx.plugin(() => {})
+  const scope = ctx.use(() => {})
   const id = brandString<SessionId>('todo-loader-agent')
   const session = await createUnpublishedSession(await memoryFixtureContext(), { id })
   const value: Agent = {
     id, options: {}, session, model: unsupportedModel(),
     inbox: unsupportedInbox(),
     status: 'idle', ctx: scope.ctx,
-    followup: () => {}, steer: () => {}, inject: () => {}, send: () => {}, cancel() {},
+    followup: () => {}, steer: () => {}, inject: () => {}, wake: () => {}, send: () => {}, cancel() {},
     runMaintenance: task => task(new AbortController().signal),
     whenIdle: () => Promise.resolve(),
   }
@@ -86,7 +86,7 @@ async function boot(configLines: readonly string[]): Promise<Context> {
   const ctx = new Context()
   context = ctx
   ctx.baseUrl = pathToFileURL(root).href + '/'
-  await ctx.plugin(Loader)
+  await ctx.use(Loader)
   ctx.loader.builtins.include = Include
   const modules = new Map<string, unknown>([
     ['@deepseek-ai/dsh-agent', AgentRegistry],

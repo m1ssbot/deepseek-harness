@@ -24,7 +24,7 @@ import GoalService, { applyGoalProjection, foldGoal, goalProjectionDefinition } 
 import type { GoalProjection, GoalProjectionState, GoalRef } from '@deepseek-ai/dsh-goal'
 import { createLiveSession, unsupportedModel, unsupportedInbox, registerTestAgent } from '@deepseek-ai/dsh-agent-loop-testkit'
 
-declare module '@deepseek-ai/dsh-llm' {
+declare module '@deepseek-ai/dsh-llm/types' {
   interface MessageSourceMap {
     'test': { kind: 'test' } & ContextFormed
   }
@@ -51,6 +51,7 @@ async function liveAgent(ctx: Context, session: Session): Promise<Agent> {
     get status() { return status },
     send: () => {},
     followup: () => {},
+    wake: () => {},
     steer: () => ({ outcome: Promise.resolve({ status: 'rejected' as const }) }),
     inject: () => { throw new Error('goal projection tests do not inject model context') },
     cancel() {},
@@ -63,11 +64,11 @@ async function liveAgent(ctx: Context, session: Session): Promise<Agent> {
 
 async function harness(withGoal: boolean): Promise<Bench> {
   const ctx = new Context()
-  await ctx.plugin(SessionStore)
-  await ctx.plugin(PersistedSessionDataService)
-  await ctx.plugin(SessionProjectionRegistry)
-  await ctx.plugin(AgentRegistry)
-  if (withGoal) await ctx.plugin(GoalService)
+  await ctx.use(SessionStore)
+  await ctx.use(PersistedSessionDataService)
+  await ctx.use(SessionProjectionRegistry)
+  await ctx.use(AgentRegistry)
+  if (withGoal) await ctx.use(GoalService)
   const session = await createLiveSession(ctx, { id: brandString<SessionId>('goal-projection-harness') })
   const agent = await liveAgent(ctx, session)
   return {
@@ -261,7 +262,7 @@ describe('goal projection unit', () => {
   it('drops the key when the goal fiber unloads (HMR safety)', async () => {
     const bench = await harness(false)
     seedMessage(bench.session)
-    const fiber = await bench.ctx.plugin(GoalService)
+    const fiber = await bench.ctx.use(GoalService)
     expect(bench.tailValues().goal).toBeNull()
     await fiber.dispose()
     expect('goal' in (bench.tailValues() ?? {})).toBe(false)

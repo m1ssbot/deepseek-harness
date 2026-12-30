@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { Context } from '@deepseek-ai/cordis'
 import { createScope, scopeOf } from '@deepseek-ai/dsh-api-session-controller/client'
-import type { ToolCallId } from '@deepseek-ai/dsh-llm'
+import type { ToolCallId } from '@deepseek-ai/dsh-llm/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -97,7 +97,7 @@ async function setupPlugin(): Promise<PluginBench> {
     resolveText: (reason: NonNullable<PendingApproval['displayReason']>) => reason.en,
   } as never)
 
-  const fiber = ctx.plugin({ apply })
+  const fiber = ctx.use({ apply })
   await fiber.await()
   if (listener === undefined) throw new Error('approval listener was not registered')
   return {
@@ -767,4 +767,49 @@ it.each(['window blur', 'hidden tab'] as const)('dismisses risk details on %s wi
   expect(document.activeElement).toBe(document.body)
   fireEvent(window, new Event('focus'))
   expect(trigger.getAttribute('aria-expanded')).toBe('false')
+})
+
+it('requests a countdown hold on pointer movement, keyboard focus or a key press', () => {
+  const onClear = vi.fn()
+  const onAllow = vi.fn(async () => {})
+  const onReject = vi.fn(async () => {})
+  const translate = (key: string, params?: Record<string, string | number>): string => {
+    if (key === 'rejectCountdown') return `Reject (${String(params?.seconds ?? '')}s)`
+    if (key === 'reject') return 'Reject'
+    if (key === 'allowOnce') return 'Allow once'
+    return key
+  }
+  const baseProps = {
+    requestKey: 'approval-timeout',
+    title: 'Allow Calculator?',
+    canAnswer: () => true,
+    onAllow,
+    onReject,
+    renderSlot: vi.fn(() => null),
+    t: translate,
+    useDocumentPortal: () => Portal,
+  } as FactoryComponentPropsOf<'conversation.approval.card'>
+
+  const { container, rerender } = render(
+    <ApprovalCard {...baseProps} rejectCountdown={{ remainingMs: 29_200, onClear }} />,
+  )
+  expect(screen.getByRole('button', { name: 'Reject (30s)' })).toBeTruthy()
+
+  const card = container.querySelector('[data-approval-key="approval-timeout"] > div')!
+  expect(onClear).not.toHaveBeenCalled()
+  fireEvent.mouseMove(card)
+  expect(onClear).toHaveBeenCalledTimes(1)
+  const detail = screen.getByRole('group')
+  act(() => { detail.focus() })
+  expect(onClear).toHaveBeenCalledTimes(2)
+  fireEvent.keyDown(detail, { key: 'ArrowDown' })
+  expect(onClear).toHaveBeenCalledTimes(3)
+  expect(onAllow).not.toHaveBeenCalled()
+  expect(onReject).not.toHaveBeenCalled()
+
+  rerender(<ApprovalCard {...baseProps} />)
+  expect(screen.getByRole('button', { name: 'Reject' })).toBeTruthy()
+  fireEvent.mouseMove(card)
+  fireEvent.keyDown(detail, { key: 'ArrowDown' })
+  expect(onClear).toHaveBeenCalledTimes(3)
 })

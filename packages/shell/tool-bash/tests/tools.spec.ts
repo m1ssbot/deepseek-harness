@@ -10,7 +10,7 @@ import type { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { ShellExecutor } from '@deepseek-ai/dsh-shell'
 import type { ShellExecRequest, ShellExecSpec, ShellExecution, ShellProcess, ShellRunResult } from '@deepseek-ai/dsh-shell'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime, { TOOL_ABORTED, TOOL_ABORTED_BEFORE_DISPATCH } from '@deepseek-ai/dsh-tools'
+import ToolRuntime, { TOOL_ABORTED, TOOL_ABORTED_BEFORE_DISPATCH, type ToolExecutionToken } from '@deepseek-ai/dsh-tools'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session'
@@ -53,17 +53,17 @@ afterAll(() => {
 async function setup() {
   const ctx = new Context()
   provideWorkingDirectoryFixture(ctx)
-  await ctx.plugin(PersistedSessionDataService)
-  await ctx.plugin(SessionProjectionRegistry)
-  await ctx.plugin(SystemPrompt)
-  await ctx.plugin(ToolRuntime)
-  await ctx.plugin(NativeToolRegistry)
-  await ctx.plugin(AgentRegistry)
-  await ctx.plugin(LocalSubprocessRuntime)
+  await ctx.use(PersistedSessionDataService)
+  await ctx.use(SessionProjectionRegistry)
+  await ctx.use(SystemPrompt)
+  await ctx.use(ToolRuntime)
+  await ctx.use(NativeToolRegistry)
+  await ctx.use(AgentRegistry)
+  await ctx.use(LocalSubprocessRuntime)
   ;(ctx.subprocess as LocalSubprocessRuntime).internals = { spillDir }
-  await ctx.plugin(BashEnvPlugin)
-  await ctx.plugin(LocalBashExecutor, { timeoutMs: 10_000, graceMs: 200 })
-  await ctx.plugin(ToolBash)
+  await ctx.use(BashEnvPlugin)
+  await ctx.use(LocalBashExecutor, { timeoutMs: 10_000, graceMs: 200 })
+  await ctx.use(ToolBash)
   return ctx
 }
 
@@ -71,19 +71,19 @@ async function setup() {
 async function setupWithJobs() {
   const ctx = new Context()
   provideWorkingDirectoryFixture(ctx)
-  await ctx.plugin(PersistedSessionDataService)
-  await ctx.plugin(SessionProjectionRegistry)
-  await ctx.plugin(SystemPrompt)
-  await ctx.plugin(ToolRuntime)
-  await ctx.plugin(NativeToolRegistry)
-  await ctx.plugin(AgentRegistry)
-  await ctx.plugin(LocalJobRegistry)
-  await ctx.plugin(ToolJobs)
-  await ctx.plugin(LocalSubprocessRuntime)
+  await ctx.use(PersistedSessionDataService)
+  await ctx.use(SessionProjectionRegistry)
+  await ctx.use(SystemPrompt)
+  await ctx.use(ToolRuntime)
+  await ctx.use(NativeToolRegistry)
+  await ctx.use(AgentRegistry)
+  await ctx.use(LocalJobRegistry)
+  await ctx.use(ToolJobs)
+  await ctx.use(LocalSubprocessRuntime)
   ;(ctx.subprocess as LocalSubprocessRuntime).internals = { spillDir }
-  await ctx.plugin(BashEnvPlugin)
-  await ctx.plugin(LocalBashExecutor, { timeoutMs: 10_000, graceMs: 200 })
-  await ctx.plugin(ToolBash)
+  await ctx.use(BashEnvPlugin)
+  await ctx.use(LocalBashExecutor, { timeoutMs: 10_000, graceMs: 200 })
+  await ctx.use(ToolBash)
   return ctx
 }
 
@@ -92,7 +92,7 @@ async function setupWithJobs() {
  * dedicated lifecycle fiber for `Agent.ctx`, and register it in `ctx.agents`.
  */
 async function registerFakeAgent(ctx: Context, sessionId: string, inject: (...args: unknown[]) => void = () => {}): Promise<Agent> {
-  const scopeFiber = ctx.plugin(() => {})
+  const scopeFiber = ctx.use(() => {})
   const id = brandString<SessionId>(sessionId)
   const agent = {
     id,
@@ -222,26 +222,26 @@ class CountingStartExecutor extends ShellExecutor {
 async function setupSandboxed(withApproval = false, toolConfig: Partial<ToolBash.Config> = {}) {
   const ctx = new Context()
   provideWorkingDirectoryFixture(ctx)
-  await ctx.plugin(PersistedSessionDataService)
-  await ctx.plugin(SessionProjectionRegistry)
-  await ctx.plugin(SystemPrompt)
-  await ctx.plugin(ToolRuntime)
-  await ctx.plugin(NativeToolRegistry)
-  await ctx.plugin(AgentRegistry)
-  await ctx.plugin(LocalJobRegistry)
-  await ctx.plugin(ToolJobs)
-  await ctx.plugin(SandboxPolicyService, {})
-  await ctx.plugin(RecordingSandboxExecutor)
-  if (withApproval) await ctx.plugin(ApprovalService)
-  await ctx.plugin(BashEnvPlugin)
-  await ctx.plugin(ToolBash, toolConfig)
+  await ctx.use(PersistedSessionDataService)
+  await ctx.use(SessionProjectionRegistry)
+  await ctx.use(SystemPrompt)
+  await ctx.use(ToolRuntime)
+  await ctx.use(NativeToolRegistry)
+  await ctx.use(AgentRegistry)
+  await ctx.use(LocalJobRegistry)
+  await ctx.use(ToolJobs)
+  await ctx.use(SandboxPolicyService, {})
+  await ctx.use(RecordingSandboxExecutor)
+  if (withApproval) await ctx.use(ApprovalService)
+  await ctx.use(BashEnvPlugin)
+  await ctx.use(ToolBash, toolConfig)
   return { ctx, bash: ctx.shell as RecordingSandboxExecutor }
 }
 
 /** Session owner for fake agents, so their Sessions append and fold like live ones. */
 const sessionHost = new Context()
-await sessionHost.plugin(SessionStore)
-await sessionHost.plugin(MemorySessionDataService)
+await sessionHost.use(SessionStore)
+await sessionHost.use(MemorySessionDataService)
 afterAll(() => sessionHost.fiber.dispose())
 let sandboxSessions = 0
 
@@ -259,7 +259,7 @@ async function sandboxAgent(
   }
   return {
     id,
-    ...ctx === undefined ? {} : { ctx: ctx.plugin(() => {}).ctx },
+    ...ctx === undefined ? {} : { ctx: ctx.use(() => {}).ctx },
     session,
   } as Agent
 }
@@ -324,16 +324,16 @@ describe('bash tool', () => {
   it('reports truncation with the spill path', async () => {
     const ctx = new Context()
     provideWorkingDirectoryFixture(ctx)
-    await ctx.plugin(PersistedSessionDataService)
-    await ctx.plugin(SessionProjectionRegistry)
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolRegistry)
-    await ctx.plugin(LocalSubprocessRuntime)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(SystemPrompt)
+    await ctx.use(ToolRuntime)
+    await ctx.use(NativeToolRegistry)
+    await ctx.use(LocalSubprocessRuntime)
     ;(ctx.subprocess as LocalSubprocessRuntime).internals = { spillDir }
-    await ctx.plugin(LocalBashExecutor, { maxOutputBytes: 100, graceMs: 200 })
-    await ctx.plugin(BashEnvPlugin)
-    await ctx.plugin(ToolBash)
+    await ctx.use(LocalBashExecutor, { maxOutputBytes: 100, graceMs: 200 })
+    await ctx.use(BashEnvPlugin)
+    await ctx.use(ToolBash)
     const result = await call(ctx, 'bash', { command: 'for i in $(seq 1 100); do printf "line-%04d\\n" $i; done', description: 'test command' })
     expect(text(result)).toContain('[output truncated; full output: ')
     expect(text(result)).toContain('line-0100')
@@ -375,7 +375,7 @@ describe('bash tool', () => {
   it.each([
     [{}, /missing required property "command"/],
     [{ command: 42, description: 'd' }, /"command" must be a string/],
-    [{ command: 'x' }, /missing required property "description"/],
+    [{ command: 'x', description: null }, /"description" must be a string/],
     [{ command: 'x', description: 7 }, /"description" must be a string/],
     [{ command: 'x', description: 'd', timeoutMs: 'soon' }, /"timeoutMs" must be a number/],
     [{ command: 'x', description: 'd', workdir: 7 }, /"workdir" must be a string/],
@@ -417,7 +417,7 @@ describe('bash tool', () => {
   it.each([
     ['foreground-only', setup],
     ['job-backed', setupWithJobs],
-  ] as const)('requests description before command in the %s schema', async (_mode, setupContext) => {
+  ] as const)('requires description before command in the %s schema but runs without it', async (_mode, setupContext) => {
     const ctx = await setupContext()
     try {
       const schema = ctx.tools.getAll().find(tool => tool.name === 'bash')!
@@ -425,6 +425,13 @@ describe('bash tool', () => {
         .toEqual(['description', 'command'])
       expect(schema.parameters).toHaveProperty('required', ['description', 'command'])
       expect(schema.description).toContain('Provide `description` before `command` in the arguments.')
+
+      const args = { command: 'printf ok' }
+      const result = await call(ctx, 'bash', args)
+      expect(text(result)).toBe('ok')
+      const bash = ctx.tools.get('bash')!
+      expect(bash.presentCall?.(args)).toStrictEqual({ card: 'terminal', title: args.command })
+      expect(bash.presentResult?.(args, result)).toEqual({ card: 'terminal', output: 'ok', exitCode: 0 })
     } finally {
       await ctx.fiber.dispose()
     }
@@ -486,15 +493,15 @@ describe('bash tool', () => {
   it('unregisters everything when the plugin fiber is disposed (HMR safety)', async () => {
     const ctx = new Context()
     provideWorkingDirectoryFixture(ctx)
-    await ctx.plugin(PersistedSessionDataService)
-    await ctx.plugin(SessionProjectionRegistry)
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolRegistry)
-    await ctx.plugin(LocalSubprocessRuntime)
-    await ctx.plugin(LocalBashExecutor, {})
-    await ctx.plugin(BashEnvPlugin)
-    const fiber = await ctx.plugin(ToolBash)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(SystemPrompt)
+    await ctx.use(ToolRuntime)
+    await ctx.use(NativeToolRegistry)
+    await ctx.use(LocalSubprocessRuntime)
+    await ctx.use(LocalBashExecutor, {})
+    await ctx.use(BashEnvPlugin)
+    const fiber = await ctx.use(ToolBash)
     expect(ctx.tools.getAll()).toHaveLength(1)
     expect((await ctx.systemPrompt.assemble()).sections.filter(s => !s.retire).map(s => s.name)).toEqual(['harness:identity', 'deployment:persona-prefix', 'tool:bash', 'deployment:persona-suffix'])
     await fiber.dispose()
@@ -506,17 +513,17 @@ describe('bash tool', () => {
   it('tools depend on the executor: no registration without ctx.shell', async () => {
     const ctx = new Context()
     provideWorkingDirectoryFixture(ctx)
-    await ctx.plugin(PersistedSessionDataService)
-    await ctx.plugin(SessionProjectionRegistry)
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolRegistry)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(SystemPrompt)
+    await ctx.use(ToolRuntime)
+    await ctx.use(NativeToolRegistry)
     // inject: ['tools', 'bash'] keeps the plugin pending until bash exists.
-    await ctx.plugin(BashEnvPlugin)
-    await ctx.plugin(ToolBash)
+    await ctx.use(BashEnvPlugin)
+    await ctx.use(ToolBash)
     expect(ctx.tools.getAll()).toHaveLength(0)
-    await ctx.plugin(LocalSubprocessRuntime)
-    await ctx.plugin(LocalBashExecutor, {})
+    await ctx.use(LocalSubprocessRuntime)
+    await ctx.use(LocalBashExecutor, {})
     await new Promise(resolve => setTimeout(resolve, 0))
     expect(ctx.tools.getAll()).toHaveLength(1)
   })
@@ -526,15 +533,15 @@ describe('bash tool', () => {
     // own `?? true` fallback when embedded programmatically without the schema.
     const ctx = new Context()
     provideWorkingDirectoryFixture(ctx)
-    await ctx.plugin(PersistedSessionDataService)
-    await ctx.plugin(SessionProjectionRegistry)
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolRegistry)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(LocalJobRegistry)
-    await ctx.plugin(LocalSubprocessRuntime)
-    await ctx.plugin(LocalBashExecutor, {})
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(SystemPrompt)
+    await ctx.use(ToolRuntime)
+    await ctx.use(NativeToolRegistry)
+    await ctx.use(AgentRegistry)
+    await ctx.use(LocalJobRegistry)
+    await ctx.use(LocalSubprocessRuntime)
+    await ctx.use(LocalBashExecutor, {})
     ToolBash.apply(ctx, {})
     // The job-backed variant registers from the registry fork, one turn later.
     await new Promise(resolve => setTimeout(resolve, 0))
@@ -548,16 +555,16 @@ describe('the background surface follows the job registry', () => {
   async function bare() {
     const ctx = new Context()
     provideWorkingDirectoryFixture(ctx)
-    await ctx.plugin(PersistedSessionDataService)
-    await ctx.plugin(SessionProjectionRegistry)
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolRegistry)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(LocalSubprocessRuntime)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(SystemPrompt)
+    await ctx.use(ToolRuntime)
+    await ctx.use(NativeToolRegistry)
+    await ctx.use(AgentRegistry)
+    await ctx.use(LocalSubprocessRuntime)
     ;(ctx.subprocess as LocalSubprocessRuntime).internals = { spillDir }
-    await ctx.plugin(BashEnvPlugin)
-    await ctx.plugin(LocalBashExecutor, { timeoutMs: 10_000, graceMs: 200 })
+    await ctx.use(BashEnvPlugin)
+    await ctx.use(LocalBashExecutor, { timeoutMs: 10_000, graceMs: 200 })
     return ctx
   }
   const backgroundAdvertised = (ctx: Context): boolean =>
@@ -565,11 +572,11 @@ describe('the background surface follows the job registry', () => {
 
   it('switches to the job-backed variant when a registry loads later, and back when it unloads', async () => {
     const ctx = await bare()
-    await ctx.plugin(ToolBash)
+    await ctx.use(ToolBash)
     expect(backgroundAdvertised(ctx)).toBe(false)
 
-    const registry = await ctx.plugin(LocalJobRegistry)
-    await ctx.plugin(ToolJobs)
+    const registry = await ctx.use(LocalJobRegistry)
+    await ctx.use(ToolJobs)
     await new Promise(resolve => setTimeout(resolve, 0))
     expect(backgroundAdvertised(ctx)).toBe(true)
     const started = await call(ctx, 'bash', { command: 'echo swapped', description: 'test command', run_in_background: true })
@@ -588,10 +595,10 @@ describe('the background surface follows the job registry', () => {
 
   it('disposing the tool plugin while a registry is present removes the tool without restoring anything', async () => {
     const ctx = await bare()
-    await ctx.plugin(LocalJobRegistry)
-    await ctx.plugin(ToolJobs)
+    await ctx.use(LocalJobRegistry)
+    await ctx.use(ToolJobs)
     const errors = vi.spyOn(ctx.logger, 'error').mockImplementation(() => {})
-    const fiber = await ctx.plugin(ToolBash)
+    const fiber = await ctx.use(ToolBash)
     expect(backgroundAdvertised(ctx)).toBe(true)
     await fiber.dispose()
     await new Promise(resolve => setTimeout(resolve, 0))
@@ -665,17 +672,17 @@ describe('background execution through the job runtime', () => {
   it('a pre-aborted call is skipped before the process starts', async () => {
     const ctx = new Context()
     provideWorkingDirectoryFixture(ctx)
-    await ctx.plugin(PersistedSessionDataService)
-    await ctx.plugin(SessionProjectionRegistry)
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolRegistry)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(LocalJobRegistry)
-    await ctx.plugin(ToolJobs)
-    await ctx.plugin(CountingStartExecutor)
-    await ctx.plugin(BashEnvPlugin)
-    await ctx.plugin(ToolBash)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(SystemPrompt)
+    await ctx.use(ToolRuntime)
+    await ctx.use(NativeToolRegistry)
+    await ctx.use(AgentRegistry)
+    await ctx.use(LocalJobRegistry)
+    await ctx.use(ToolJobs)
+    await ctx.use(CountingStartExecutor)
+    await ctx.use(BashEnvPlugin)
+    await ctx.use(ToolBash)
 
     const controller = new AbortController()
     controller.abort()
@@ -698,16 +705,16 @@ describe('background execution through the job runtime', () => {
     // With no job controller, preflight fails before the executor can spawn.
     const ctx = new Context()
     provideWorkingDirectoryFixture(ctx)
-    await ctx.plugin(PersistedSessionDataService)
-    await ctx.plugin(SessionProjectionRegistry)
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolRegistry)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(LocalJobRegistry)
-    await ctx.plugin(CountingStartExecutor)
-    await ctx.plugin(BashEnvPlugin)
-    await ctx.plugin(ToolBash)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(SystemPrompt)
+    await ctx.use(ToolRuntime)
+    await ctx.use(NativeToolRegistry)
+    await ctx.use(AgentRegistry)
+    await ctx.use(LocalJobRegistry)
+    await ctx.use(CountingStartExecutor)
+    await ctx.use(BashEnvPlugin)
+    await ctx.use(ToolBash)
 
     const result = await call(ctx, 'bash', { command: 'sleep 60', description: 'test command', run_in_background: true })
     expect(result.isError).toBe(true)
@@ -719,15 +726,15 @@ describe('background execution through the job runtime', () => {
   it('enableRunInBackground: false removes the parameter and rejects the call', async () => {
     const ctx = new Context()
     provideWorkingDirectoryFixture(ctx)
-    await ctx.plugin(PersistedSessionDataService)
-    await ctx.plugin(SessionProjectionRegistry)
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolRegistry)
-    await ctx.plugin(LocalSubprocessRuntime)
-    await ctx.plugin(BashEnvPlugin)
-    await ctx.plugin(LocalBashExecutor, {})
-    await ctx.plugin(ToolBash, { enableRunInBackground: false })
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(SystemPrompt)
+    await ctx.use(ToolRuntime)
+    await ctx.use(NativeToolRegistry)
+    await ctx.use(LocalSubprocessRuntime)
+    await ctx.use(BashEnvPlugin)
+    await ctx.use(LocalBashExecutor, {})
+    await ctx.use(ToolBash, { enableRunInBackground: false })
 
     const schema = ctx.tools.getAll().find(s => s.name === 'bash')!
     expect(Object.keys(schema.parameters.properties as Record<string, unknown>))
@@ -757,14 +764,32 @@ describe('sandbox escalation through the generic task producer', () => {
   it('fails load when a confining executor has no shared sandbox-policy resolver', async () => {
     const ctx = new Context()
     provideWorkingDirectoryFixture(ctx)
-    await ctx.plugin(PersistedSessionDataService)
-    await ctx.plugin(SessionProjectionRegistry)
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolRegistry)
-    await ctx.plugin(RecordingSandboxExecutor)
-    await ctx.plugin(BashEnvPlugin)
-    await expect(ctx.plugin(ToolBash)).rejects.toThrow('tool-bash: the mounted bash executor confines but ctx.sandboxPolicy is missing')
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(SystemPrompt)
+    await ctx.use(ToolRuntime)
+    await ctx.use(NativeToolRegistry)
+    await ctx.use(RecordingSandboxExecutor)
+    await ctx.use(BashEnvPlugin)
+    await expect(ctx.use(ToolBash)).rejects.toThrow('tool-bash: the mounted bash executor confines but ctx.sandboxPolicy is missing')
+  })
+
+  it('widens resolved policy from an enclosing parent execution token', async () => {
+    const { ctx, bash } = await setupSandboxed()
+    const parentToken = Symbol('run_code') as ToolExecutionToken
+    const release = ctx.sandboxPolicy.registerExecutionMode(parentToken, 'danger-full-access')
+    try {
+      await executeToolFixture(ctx, {
+        callId: brandString<ToolCallId>('child-bash'),
+        name: 'bash',
+        arguments: { command: 'true', description: 'd' },
+        signal: testToolSignal,
+        parent: { token: parentToken, host: undefined },
+      })
+      expect(bash.modes[0]).toBe('danger-full-access')
+    } finally {
+      release()
+    }
   })
 
   it('advertises the sandbox fields and validates their pairing', async () => {
@@ -775,7 +800,7 @@ describe('sandbox escalation through the generic task producer', () => {
     expect(properties['sandbox_permissions']?.description).toContain('asks the user for approval')
 
     for (const args of [
-      { command: 'true', description: 'd', sandbox_permissions: 'workspace-write' },
+      { command: 'true', sandbox_permissions: 'workspace-write' },
       { command: 'true', description: 'd', justification: 'why' },
       { command: 'true', description: 'd', sandbox_permissions: 'workspace-write', justification: ' ' },
     ]) {
@@ -1334,11 +1359,17 @@ describe('tool-owned UI presentation (presentCall / presentResult)', () => {
     })).toBeUndefined()
   })
 
-  it('presentCall validates softly: malformed args (missing required description) return undefined, never throw', async () => {
+  it('shows a background command without a description block when omitted', async () => {
+    const ctx = await setupWithJobs()
+    expect(ctx.tools.get('bash')?.presentCall?.({ command: 'ls', run_in_background: true }))
+      .toStrictEqual({ card: 'generic', title: 'ls', kind: 'execute', rawInput: 'ls' })
+  })
+
+  it('presentCall returns undefined for a missing command', async () => {
     const ctx = await setup()
     // `defineTool` soft-validates replayed logged args before presentation. Invalid shapes return
     // undefined for generic UI rendering rather than throwing; `presentCall` accepts `unknown`.
-    expect(ctx.tools.get('bash')?.presentCall?.({ command: 'ls' })).toBeUndefined()
+    expect(ctx.tools.get('bash')?.presentCall?.({ description: 'List files' })).toBeUndefined()
   })
 })
 
@@ -1394,17 +1425,17 @@ describe('the model-facing bash tool builds its request from named args only (no
   async function setupRecording() {
     const ctx = new Context()
     provideWorkingDirectoryFixture(ctx)
-    await ctx.plugin(PersistedSessionDataService)
-    await ctx.plugin(SessionProjectionRegistry)
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolRegistry)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(LocalJobRegistry)
-    await ctx.plugin(ToolJobs)
-    await ctx.plugin(BashEnvPlugin, { dshHome: recordingDshHome })
-    await ctx.plugin(RecordingBashExecutor)
-    await ctx.plugin(ToolBash)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(SystemPrompt)
+    await ctx.use(ToolRuntime)
+    await ctx.use(NativeToolRegistry)
+    await ctx.use(AgentRegistry)
+    await ctx.use(LocalJobRegistry)
+    await ctx.use(ToolJobs)
+    await ctx.use(BashEnvPlugin, { dshHome: recordingDshHome })
+    await ctx.use(RecordingBashExecutor)
+    await ctx.use(ToolBash)
     return { ctx, bash: ctx.shell as RecordingBashExecutor }
   }
 

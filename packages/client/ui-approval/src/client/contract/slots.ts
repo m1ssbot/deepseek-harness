@@ -1,5 +1,5 @@
 /** Approval composer and optional correlated-detail contracts. */
-import type { ToolCallId } from '@deepseek-ai/dsh-llm'
+import type { ToolCallId } from '@deepseek-ai/dsh-llm/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type {
   PropsLocale, PropsRenderFactories, PropsRuntime,
@@ -231,5 +231,12 @@ export interface ApprovalCardInput {
     onAllow: () => Promise<void>
     /** Refuse persistently when the remember checkbox is checked. */
     onReject: () => Promise<void>
+  }
+  /** Auto-reject countdown in the Reject button. Pointer motion, focus, and key presses request a hold. */
+  rejectCountdown?: {
+    /** Remaining milliseconds before the Host rejects the request. */
+    readonly remainingMs: number
+    /** Permanently clear the countdown once the user attends to the card. */
+    readonly onClear: () => void
   }
 }
